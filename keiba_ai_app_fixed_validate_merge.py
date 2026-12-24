@@ -61,7 +61,7 @@ MODEL_PATH = APP_DIR / "models" / "nyanko_keiba_top3_model.pkl"
 TARGET_CSV_PATH = APP_DIR / "yosou.csv"
 DATA_DIR = APP_DIR / "data"
 
-VERSION = "v26 完全統合版（スクレイピング・確率校正・AI分析統合にゃ）"
+VERSION = "v26.1 改修版（確率整合・券種別EV/Kelly安全化）"
 
 # ============================================================
 # 定数
@@ -1708,7 +1708,8 @@ def predict(bundle, df, strategy_mode=STRATEGY_MODE_ROI):
     )
     df = df.drop(columns=["_composite_rank"])
     df["mark"] = df["ml_rank"].map({1:"◎",2:"○",3:"▲",4:"△",5:"☆",6:"×",7:"×",8:"×"}).fillna("")
-    df["expected_value"] = df["ml_top3_prob"] * df["odds"].fillna(0)
+    # 期待値は add_value_strategy 内で実際の複勝オッズがある場合のみ算出する。
+    df["expected_value"] = np.nan
 
     # EV計算（オッズ帯別係数版にゃ）にゃ
     df = add_ev_score(df)
@@ -1761,6 +1762,7 @@ def add_ev_score(df: pd.DataFrame) -> pd.DataFrame:
     implied_raw = odds.apply(_odds_to_top3_rate)
     implied_adjusted = implied_raw * (1.0 - FUKUSHO_DEDUCTION)
     df["implied_top3"] = implied_adjusted.clip(0, 0.95).round(4)
+    df["implied_top3_method"] = "単勝オッズ帯からの参考推定（実測複勝市場確率ではない）"
 
     # EV乖離 = AIの3着内確率 - 市場の暗示3着内確率
     valid_mask = odds > 1.0
@@ -1820,37 +1822,42 @@ def add_danger_level(df: pd.DataFrame) -> pd.DataFrame:
 
 def add_kelly_ratio(df: pd.DataFrame) -> pd.DataFrame:
     """
-    v24: Kelly比を1種類（複勝ベース）で三連複にも流用
-    v25: 複勝Kelly と 三連複Kelly を別々に計算
+    実オッズがある券種だけKelly比を計算する。
+    複勝は複勝オッズ下限、三連複は組み合わせ確率と組み合わせオッズが
+    そろった場合のみ計算する。単勝オッズからの架空推定は行わない。
     """
     df = df.copy()
-    prob = pd.to_numeric(df.get("ml_top3_prob", 0), errors="coerce").fillna(0)
-    odds = pd.to_numeric(df.get("odds", 0), errors="coerce").fillna(0)
+    prob = pd.to_numeric(df.get("ml_top3_prob", 0), errors="coerce").fillna(0).clip(0, 1)
 
-    # ── 複勝Kelly ──
-    fukusho_odds_est = odds.apply(
-        lambda o: o * _odds_to_top3_rate(o) if o > 0 else 1.0
-    ).clip(lower=1.0)
-    b_fuku = (fukusho_odds_est * (1 - FUKUSHO_DEDUCTION) - 1).clip(lower=0)
-    q = 1 - prob
-    kelly_fuku = np.where(b_fuku > 0, (prob * b_fuku - q) / b_fuku, 0.0)
-    kelly_fuku = np.clip(kelly_fuku, 0, 1)
-    df["kelly_ratio"] = (kelly_fuku * KELLY_FRACTION_FUKUSHO).round(4)
+    # 取得元により列名が異なる場合を吸収。複勝レンジなら下限を採用して保守的に計算。
+    fuku_col = next((c for c in (
+        "fukusho_odds_min", "fukusho_min_odds", "place_odds_min",
+        "複勝オッズ下限", "複勝オッズ_min", "fukusho_odds"
+    ) if c in df.columns), None)
+    if fuku_col is not None:
+        fuku_odds = pd.to_numeric(df[fuku_col], errors="coerce")
+        b = (fuku_odds - 1.0).clip(lower=0)
+        q = 1.0 - prob
+        k = np.where((b > 0) & fuku_odds.notna(), (prob * b - q) / b, 0.0)
+        df["kelly_ratio"] = (np.clip(k, 0, 1) * KELLY_FRACTION_FUKUSHO).round(4)
+    else:
+        df["kelly_ratio"] = 0.0
+    df["kelly_fukusho_odds_source"] = fuku_col or "未取得"
 
-    # ── 三連複Kelly ──
-    # 3頭同時的中の期待確率は単馬の1/6〜1/10程度と想定
-    # フィールドサイズを使って簡易補正（全レース平均16頭で計算）
-    fs = pd.to_numeric(df.get("field_size", 16), errors="coerce").fillna(16).clip(lower=8)
-    # 三連複オッズ簡易推定: 単勝オッズ^1.5 × 定数（実績的な近似）
-    san_odds_est = (odds ** 1.5 * 0.8).clip(lower=3.0)
-    b_san = (san_odds_est * (1 - SANRENPUKU_DEDUCTION) - 1).clip(lower=0)
-    # 三連複的中確率 ≈ ml_top3_prob / (field_size / 3)^0.5 の近似
-    san_prob = (prob / np.sqrt(fs / 3.0)).clip(0, 0.5)
-    q_san = 1 - san_prob
-    kelly_san = np.where(b_san > 0, (san_prob * b_san - q_san) / b_san, 0.0)
-    kelly_san = np.clip(kelly_san, 0, 1)
-    df["kelly_ratio_sanren"] = (kelly_san * KELLY_FRACTION_SANREN).round(4)
-
+    # 三連複は馬単位のKellyにできない。行に組合せ確率と実オッズがある場合のみ。
+    combo_prob_col = next((c for c in ("sanren_combo_prob", "combo_probability") if c in df.columns), None)
+    combo_odds_col = next((c for c in ("sanren_combo_odds", "combo_odds") if c in df.columns), None)
+    if combo_prob_col and combo_odds_col:
+        cp = pd.to_numeric(df[combo_prob_col], errors="coerce").fillna(0).clip(0, 1)
+        co = pd.to_numeric(df[combo_odds_col], errors="coerce")
+        b3 = (co * (1.0 - SANRENPUKU_DEDUCTION) - 1.0).clip(lower=0)
+        q3 = 1.0 - cp
+        k3 = np.where((b3 > 0) & co.notna(), (cp * b3 - q3) / b3, 0.0)
+        df["kelly_ratio_sanren"] = (np.clip(k3, 0, 1) * KELLY_FRACTION_SANREN).round(4)
+        df["kelly_sanren_status"] = "組合せ実データで計算"
+    else:
+        df["kelly_ratio_sanren"] = 0.0
+        df["kelly_sanren_status"] = "組合せ確率・実オッズ未取得"
     return df
 
 
@@ -1890,8 +1897,21 @@ def add_value_strategy(df: pd.DataFrame, strategy_mode: str = STRATEGY_MODE_ROI)
     df = df.copy()
     df["odds"] = pd.to_numeric(df.get("odds", 0), errors="coerce").fillna(0)
     df["popularity"] = pd.to_numeric(df.get("popularity", 99), errors="coerce").fillna(99)
-    df["ml_top3_prob"] = pd.to_numeric(df.get("ml_top3_prob", 0), errors="coerce").fillna(0)
-    df["expected_value"] = (df["ml_top3_prob"] * df["odds"]).round(3)
+    df["ml_top3_prob"] = pd.to_numeric(df.get("ml_top3_prob", 0), errors="coerce").fillna(0).clip(0, 1)
+    fuku_col = next((c for c in (
+        "fukusho_odds_min", "fukusho_min_odds", "place_odds_min",
+        "複勝オッズ下限", "複勝オッズ_min", "fukusho_odds"
+    ) if c in df.columns), None)
+    if fuku_col is not None:
+        fuku_odds = pd.to_numeric(df[fuku_col], errors="coerce")
+        # 複勝の期待払戻倍率（控除率補正後）。単勝オッズは混ぜない。
+        df["expected_value"] = (df["ml_top3_prob"] * fuku_odds).where(fuku_odds > 0)
+        df["expected_value_net"] = df["expected_value"] - 1.0
+        df["expected_value_status"] = "複勝オッズ下限で算出"
+    else:
+        df["expected_value"] = np.nan
+        df["expected_value_net"] = np.nan
+        df["expected_value_status"] = "複勝オッズ未取得・算出不可"
 
     ev_score = pd.to_numeric(df.get("ev_score", 0), errors="coerce").fillna(0)
     jockey_rate = pd.to_numeric(df.get("jockey_top3_rate_prior", 0), errors="coerce").fillna(0)
@@ -1938,12 +1958,15 @@ def add_value_strategy(df: pd.DataFrame, strategy_mode: str = STRATEGY_MODE_ROI)
            + df["fav_weak_penalty"])
     ).round(3)
 
-    df["_sanrenpuku_ev_approx"] = (
-        df["ml_top3_prob"] * df["odds"] * (1.0 - SANRENPUKU_DEDUCTION)
-    ).round(3)
+    # 三連複は組合せ確率×組合せオッズが必要。馬単位の代用品は作らない。
+    df["_sanrenpuku_ev_approx"] = 0.0
 
     if strategy_mode == STRATEGY_MODE_ROI:
         def judge_roi(row):
+            if fuku_col is None or pd.isna(row.get("expected_value_net", np.nan)):
+                return "見送り", "複勝オッズ未取得のため券種別EVを算出できない"
+            if row.get("expected_value_net", -1) <= 0:
+                return "見送り", "複勝の期待値がマイナス"
             ev = row.get("ev_score", 0)
             pop = row.get("popularity", 99)
             ml_rank = row.get("ml_rank", 99)
@@ -6707,93 +6730,51 @@ def apply_roi_optimized_filter(df: pd.DataFrame,
 def calibrate_prob_isotonic(raw_prob: np.ndarray,
                              reference_hitrate: float = None) -> np.ndarray:
     """
-    Isotonic Regression 近似によるキャリブレーションにゃ。
+    レース内の3着内確率を整合させる関数。
 
-    【改善点にゃ】
-    1. 単純なシグモイド圧縮から「単調増加制約付き補正」にゃ
-    2. 実際の3着内率（約21.8%）に合わせた補正にゃ
-    3. 過学習モデルの確率の「平滑化」にゃ
-
-    reference_hitrate: 実際の3着内率（デフォルト0.218にゃ）
+    注意: これは統計的なIsotonic/Platt校正ではない。
+    学習済みモデルの相対スコアを、レース内合計が最大3.0になるよう
+    上限制約付きで配分する処理。実測校正には別途、時系列分離した
+    検証データで学習した校正器が必要。
+    reference_hitrate は後方互換のため引数だけ残す。
     """
-    if len(raw_prob) == 0:
-        return raw_prob
+    p = np.asarray(raw_prob, dtype=float).reshape(-1)
+    if p.size == 0:
+        return p.copy()
+    p = np.nan_to_num(p, nan=0.0, posinf=0.0, neginf=0.0)
+    p = np.clip(p, 0.0, 1.0)
+    n = p.size
+    target = float(min(3, n))
+    if target <= 0:
+        return np.zeros_like(p)
+    if not np.any(p > 0):
+        p = np.ones(n, dtype=float)
 
-    # 参照的中率にゃ（PKLのmetricsから取るにゃ、なければ競馬の一般的な値にゃ）
-    if reference_hitrate is None:
-        reference_hitrate = 0.218  # 17〜18頭立てで3着内=3/17≈18%にゃ
+    # min(1, lambda * p_i) の合計が target になる lambda を二分探索。
+    lo, hi = 0.0, 1.0
+    while np.minimum(1.0, hi * p).sum() < target and hi < 1e12:
+        hi *= 2.0
+    for _ in range(100):
+        mid = (lo + hi) / 2.0
+        if np.minimum(1.0, mid * p).sum() < target:
+            lo = mid
+        else:
+            hi = mid
+    out = np.minimum(1.0, hi * p)
 
-    p = np.clip(raw_prob, 1e-6, 1 - 1e-6)
-    n = len(p)
-
-    # ── Step1: 確率の合計を理論値3.0に正規化にゃ ──
-    target_sum = 3.0
-    p_sum = float(p.sum())
-    if p_sum > 0:
-        p_scaled = p * (target_sum / p_sum)
-    else:
-        p_scaled = p.copy()
-    p_scaled = np.clip(p_scaled, 0, 0.95)
-
-    # ── Step2: Isotonic Regression 近似にゃ ──
-    # 確率が単調に並ぶよう「プールアジャセント バイオレーター」で平滑化にゃ
-    # （PAVA: Pool Adjacent Violators Algorithmにゃ）
-    def pava(y):
-        """単調増加制約を満たすよう平均化にゃ"""
-        y = np.array(y, dtype=float)
-        n = len(y)
-        # 降順ソートのインデックスにゃ
-        idx = np.argsort(-y)
-        y_sorted = y[idx]
-        # PAVA適用にゃ（降順にゃ）
-        i = 0
-        while i < n - 1:
-            if y_sorted[i] < y_sorted[i+1]:
-                # バイオレーション発生にゃ → 平均化にゃ
-                j = i + 1
-                while j < n and y_sorted[j] > y_sorted[i]:
-                    avg = np.mean(y_sorted[i:j+1])
-                    y_sorted[i:j+1] = avg
-                    j += 1
-            i += 1
-        # 元の順序に戻すにゃ
-        result = np.empty_like(y)
-        result[idx] = y_sorted
-        return result
-
-    p_isotonic = pava(p_scaled)
-
-    # ── Step3: 参照的中率に合わせた補正にゃ ──
-    # 期待3着内頭数 = 頭数 × reference_hitrate にゃ
-    target_top3 = n * reference_hitrate
-    current_sum = float(p_isotonic.sum())
-    if current_sum > 0:
-        p_final = p_isotonic * (target_top3 / current_sum)
-    else:
-        p_final = p_isotonic
-
-    # ── Step4: Platt Scaling 近似にゃ（sigmoid calibrationにゃ）──
-    # logistic: p_cal = 1/(1+exp(-(A*logit(p)+B)))
-    # A,Bはデフォルト値を使うにゃ（実データがあれば学習するにゃ）
-    A = 0.85  # 過学習モデルは圧縮するにゃ（< 1にゃ）
-    B = 0.0   # バイアス補正にゃ
-    logit_p = np.log(np.clip(p_final, 1e-6, 1-1e-6) /
-                     (1 - np.clip(p_final, 1e-6, 1-1e-6) + 1e-8) + 1e-8)
-    p_platt = 1.0 / (1.0 + np.exp(-(A * logit_p + B)))
-
-    # ── Step5: 最終正規化にゃ ──
-    final_sum = float(p_platt.sum())
-    if final_sum > 0:
-        p_final2 = p_platt * (target_top3 / final_sum)
-    else:
-        p_final2 = p_platt
-
-    # ── Step6: 微小ノイズにゃ（同率防止にゃ）──
-    rng = np.random.default_rng(42)
-    noise = rng.uniform(-1e-6, 1e-6, len(p_final2))
-    p_final2 = p_final2 + noise
-
-    return np.clip(p_final2, 0.01, 0.95)
+    # 浮動小数点誤差を最後の余力にだけ配分し、合計を正確に保つ。
+    diff = target - float(out.sum())
+    if abs(diff) > 1e-10:
+        if diff > 0:
+            room = 1.0 - out
+            room_sum = float(room.sum())
+            if room_sum > 0:
+                out += room * (diff / room_sum)
+        else:
+            active = out > 0
+            if active.any():
+                out[active] += diff / int(active.sum())
+    return np.clip(out, 0.0, 1.0)
 
 
 def fit_calibrator_from_history(bundle,

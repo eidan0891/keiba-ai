@@ -61,7 +61,7 @@ MODEL_PATH = APP_DIR / "models" / "nyanko_keiba_top3_model.pkl"
 TARGET_CSV_PATH = APP_DIR / "yosou.csv"
 DATA_DIR = APP_DIR / "data"
 
-VERSION = "v26.1 改修版（確率整合・券種別EV/Kelly安全化）"
+VERSION = "v26.2 完成強化版（精度検証・確率校正診断・EV安全化）"
 
 # ============================================================
 # 定数
@@ -7970,6 +7970,100 @@ def _read_backtest_csv(raw: bytes, fname: str) -> pd.DataFrame | None:
     return None
 
 
+
+# ============================================================
+# v26.2 精度検証・時系列ホールドアウト分析
+# ============================================================
+def evaluate_prediction_probabilities(history_df: pd.DataFrame) -> dict:
+    """既存の予測確率と実着順を照合する。モデル再学習を装わない診断専用。"""
+    if history_df is None or history_df.empty or "finish" not in history_df.columns:
+        return {"error": "着順付きデータが必要です。"}
+    prob_col = next((c for c in ("ml_top3_prob", "calibrated_prob", "ml_top3_prob_raw") if c in history_df.columns), None)
+    if prob_col is None:
+        return {"error": "予測確率列（ml_top3_prob / calibrated_prob）がありません。先に予想CSVを出力してください。"}
+    d = history_df.copy()
+    d["_p"] = pd.to_numeric(d[prob_col], errors="coerce").clip(0, 1)
+    d["_finish"] = pd.to_numeric(d["finish"], errors="coerce")
+    d = d[d["_p"].notna() & d["_finish"].gt(0)].copy()
+    if d.empty:
+        return {"error": "有効な確率・着順データがありません。"}
+    d["_y"] = d["_finish"].between(1, 3).astype(int)
+    eps = 1e-7
+    pp = d["_p"].clip(eps, 1-eps)
+    brier = float(np.mean((pp - d["_y"]) ** 2))
+    logloss = float(-np.mean(d["_y"] * np.log(pp) + (1-d["_y"]) * np.log(1-pp)))
+    d["_bin"] = pd.cut(d["_p"], bins=[0,.05,.10,.15,.20,.25,.30,.40,.50,.60,.70,.80,.90,1.000001], include_lowest=True)
+    curve = d.groupby("_bin", observed=True).agg(
+        件数=("_y", "size"), 予測平均=("_p", "mean"), 実測率=("_y", "mean")
+    ).reset_index()
+    curve["確率帯"] = curve["_bin"].astype(str)
+    curve["乖離"] = curve["予測平均"] - curve["実測率"]
+    curve = curve[["確率帯", "件数", "予測平均", "実測率", "乖離"]]
+    race_col = "race_key" if "race_key" in d.columns else ("race_id" if "race_id" in d.columns else None)
+    if race_col:
+        per_race = d.groupby(race_col).agg(予測合計=("_p", "sum"), 実際の3着内頭数=("_y", "sum"))
+        race_sum_mae = float(np.mean(np.abs(per_race["予測合計"] - per_race["実際の3着内頭数"])))
+        race_count = len(per_race)
+    else:
+        race_sum_mae, race_count = float("nan"), 0
+    # 日付があれば時系列で末尾20%を独立表示。これはモデル再学習WFではなく、保存済み予測の時系列分割。
+    date_col = next((c for c in ("date_int", "date", "開催日") if c in d.columns), None)
+    holdout = None
+    if date_col:
+        d["_date"] = pd.to_datetime(d[date_col].astype(str), errors="coerce")
+        dated = d[d["_date"].notna()].sort_values("_date")
+        if dated["_date"].nunique() >= 5:
+            cutoff = dated["_date"].quantile(.8)
+            h = dated[dated["_date"] > cutoff]
+            if len(h):
+                hp = h["_p"].clip(eps, 1-eps)
+                holdout = {"開始日": str(h["_date"].min().date()), "終了日": str(h["_date"].max().date()),
+                           "頭数": int(len(h)), "Brier": float(np.mean((hp-h["_y"])**2)),
+                           "LogLoss": float(-np.mean(h["_y"]*np.log(hp)+(1-h["_y"])*np.log(1-hp))),
+                           "3着内的中率": float(h["_y"].mean())}
+    # セグメント分析（利用可能な項目だけ）
+    segments=[]
+    for col in ("place", "distance", "going", "track_type", "field_size"):
+        if col in d.columns:
+            tmp=d.groupby(col, dropna=False).agg(頭数=("_y","size"), Brier=("_y", lambda y: float(np.mean((d.loc[y.index,"_p"]-y)**2))), 実測3着内率=("_y","mean")).reset_index()
+            tmp.insert(0,"区分",col)
+            tmp=tmp.rename(columns={col:"値"})
+            segments.append(tmp)
+    segment_df=pd.concat(segments,ignore_index=True) if segments else pd.DataFrame()
+    return {"prob_col":prob_col,"n":len(d),"races":race_count,"top3_rate":float(d["_y"].mean()),
+            "brier":brier,"logloss":logloss,"race_sum_mae":race_sum_mae,
+            "curve":curve,"segments":segment_df,"holdout":holdout}
+
+
+def show_prediction_validation(history_df: pd.DataFrame) -> None:
+    """保存済み予測の精度・確率校正診断UI。"""
+    st.markdown("### 🧪 AI精度・確率校正の検証")
+    st.caption("予想CSVに保存された確率と実着順を比較します。確率の再学習や、未保存データの予測を自動で行う機能ではありません。")
+    result=evaluate_prediction_probabilities(history_df)
+    if "error" in result:
+        st.info(result["error"])
+        return
+    a,b,c,dcol=st.columns(4)
+    a.metric("対象頭数",f"{result['n']:,}")
+    b.metric("対象レース",f"{result['races']:,}")
+    c.metric("Brier Score",f"{result['brier']:.4f}",help="小さいほど良い。異なるデータ構成間の単純比較には注意。")
+    dcol.metric("Log Loss",f"{result['logloss']:.4f}",help="小さいほど良い。確率の過信に強く罰則を与えます。")
+    st.metric("予測確率合計と実際の3着内頭数の平均絶対誤差",f"{result['race_sum_mae']:.3f} 頭")
+    st.markdown("#### 確率帯別：予測確率と実測3着内率")
+    st.dataframe(result["curve"].round(4),use_container_width=True,hide_index=True)
+    if not result["curve"].empty:
+        chart=result["curve"].set_index("確率帯")[["予測平均","実測率"]]
+        st.line_chart(chart)
+    if result["holdout"]:
+        st.markdown("#### 時系列末尾20%（保存済み予測のホールドアウト）")
+        st.json(result["holdout"])
+        st.caption("注意：この分割はモデルの過去データ再学習を伴う厳密なWalk-Forwardではありません。予測CSV自体が学習データ外で作られていることを確認してください。")
+    if not result["segments"].empty:
+        st.markdown("#### 条件別精度")
+        st.dataframe(result["segments"].round(4),use_container_width=True,hide_index=True)
+    st.download_button("📥 精度検証CSV",data=result["curve"].to_csv(index=False,encoding="utf-8-sig").encode("utf-8-sig"),
+                       file_name="prediction_calibration_report.csv",mime="text/csv")
+
 def show_backtest_v2_tab(bundle, strategy_mode=STRATEGY_MODE_ROI):
     """バックテスト v2 完全表示にゃ"""
     st.header("📊 バックテスト v2（完全版・比較分析にゃ）")
@@ -8148,6 +8242,9 @@ def show_backtest_v2_tab(bundle, strategy_mode=STRATEGY_MODE_ROI):
     n_valid = int(pd.to_numeric(hist_df2["finish"], errors="coerce").notna().sum())
     n_races = hist_df2["race_key"].nunique()
     st.success(f"✅ データ読込完了にゃ: {len(hist_df2)}行 / 有効着順:{n_valid}行 / {n_races}レースにゃ")
+
+    with st.expander("🧪 AI精度・確率校正レポート（先に確認推奨）", expanded=True):
+        show_prediction_validation(hist_df2)
 
     # ── 実行モード選択にゃ ──
     run_mode = st.radio(
